@@ -1,20 +1,49 @@
 /* Shell smoke test: loads each lab in jsdom and checks the injected chrome
    works (theme toggle, completion, prev/next, level switcher, tab mirroring). */
 import { readFileSync } from 'node:fs';
-import { join, dirname } from 'node:path';
+import { join, dirname, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { JSDOM, ResourceLoader } from 'jsdom';
+import jsdomPkg from 'jsdom';
+import undici from 'undici';
+const { JSDOM, VirtualConsole } = jsdomPkg;
+const { Dispatcher } = undici;
 
-class LocalLoader extends ResourceLoader {
-  fetch(url, options) {
-    const p = new URL(url).pathname;
-    const file = join(root, 'public', p);
+class LocalDispatcher extends Dispatcher {
+  dispatch(opts, handler) {
+    const urlString = opts.opaque?.url || opts.origin + opts.path;
+    let pathname;
     try {
-      return Promise.resolve(Buffer.from(readFileSync(file)));
+      pathname = new URL(urlString).pathname;
     } catch {
-      return Promise.reject(new Error(`not found: ${p}`));
+      handler.onResponseError?.(null, new Error(`bad url: ${urlString}`));
+      return false;
     }
+    const file = join(root, 'public', normalize(decodeURIComponent(pathname)));
+    let buf;
+    try {
+      buf = readFileSync(file);
+    } catch {
+      handler.onResponseError?.(null, new Error(`not found: ${pathname}`));
+      return false;
+    }
+    const controller = { resume() {}, pause() {}, abort() {}, paused: false, aborted: false };
+    try {
+      handler.onRequestStart?.(controller, {});
+      handler.onResponseStart?.(controller, 200, { 'content-type': guessType(pathname) }, 'OK');
+      handler.onResponseData?.(controller, buf);
+      handler.onResponseEnd?.(controller, {});
+    } catch (e) {
+      handler.onResponseError?.(controller, e);
+    }
+    return true;
   }
+}
+
+function guessType(p) {
+  if (p.endsWith('.html')) return 'text/html; charset=utf-8';
+  if (p.endsWith('.css')) return 'text/css; charset=utf-8';
+  if (p.endsWith('.js')) return 'text/javascript; charset=utf-8';
+  return 'application/octet-stream';
 }
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -44,7 +73,7 @@ for (const [file, track] of LABS) {
 
   const dom = new JSDOM(html, {
     runScripts: 'dangerously',
-    resources: new LocalLoader(),
+    resources: new LocalDispatcher(),
     pretendToBeVisual: true,
     url: `https://spectrix.test/${file}`,
     virtualConsole,
